@@ -1,0 +1,92 @@
+name: Build Fabric 26.3 Mod JAR
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for ZIP archive
+        id: check_zip
+        shell: bash
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "has_zip=false" >> "$GITHUB_OUTPUT"
+            echo "根目錄尚未發現 .zip 檔案，請直接上傳 .zip 後即可自動編譯。"
+          else
+            echo "has_zip=true" >> "$GITHUB_OUTPUT"
+            echo "偵測到 ZIP 檔案: ${zips[*]}"
+          fi
+
+      - name: Set up JDK 25
+        if: steps.check_zip.outputs.has_zip == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Set up Gradle 9.6.0
+        if: steps.check_zip.outputs.has_zip == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.0'
+
+      - name: Auto-resolve latest Fabric API for MC 26.3
+        if: steps.check_zip.outputs.has_zip == 'true'
+        id: resolve_fapi
+        shell: bash
+        run: |
+          FAPI_VER=$(curl -fsSL https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml \
+            | grep -oE '<version>[^<]+\+26\.3(\.[0-9]+)?</version>' \
+            | sed -E 's/<\/?version>//g' \
+            | tail -n 1 || true)
+          echo "Detected Fabric API 26.3 version: ${FAPI_VER:-0.168.0+26.3 (fallback)}"
+          if [ -n "$FAPI_VER" ]; then
+            echo "fapi_arg=-Pfabric_version=$FAPI_VER" >> "$GITHUB_OUTPUT"
+          else
+            echo "fapi_arg=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Unzip and Build JAR
+        if: steps.check_zip.outputs.has_zip == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          shopt -s nullglob
+          for zip_file in *.zip; do
+            echo "=== 正在解壓並編譯: $zip_file ==="
+            rm -rf _build_work
+            mkdir -p _build_work
+            unzip -oq "$zip_file" -d _build_work
+            GRADLE_FILE=$(find _build_work -maxdepth 3 -name 'build.gradle' -print -quit)
+            if [ -z "$GRADLE_FILE" ]; then
+              echo "::error::在 $zip_file 中找不到 build.gradle"
+              exit 1
+            fi
+            PROJECT_DIR=$(dirname "$GRADLE_FILE")
+            echo "Project directory: $PROJECT_DIR"
+            (cd "$PROJECT_DIR" && gradle build --no-daemon --stacktrace ${{ steps.resolve_fapi.outputs.fapi_arg }})
+            find "$PROJECT_DIR/build/libs" -maxdepth 1 -name '*.jar' ! -name '*-sources.jar' -exec cp {} dist/ \;
+          done
+          ls -la dist/
+
+      - name: Upload Mod JAR Artifact
+        if: steps.check_zip.outputs.has_zip == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tconstruct-26.3-fabric-jars
+          path: dist/*.jar
+          if-no-files-found: error
